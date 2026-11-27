@@ -1,0 +1,533 @@
+---
+title: "CM_analysis"
+author: "Andrew_Muir"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Script focusing on illustrations of differences in the CM and SCM CD8 compartment between CMV and EBV specific cells, as a proxy to understand the effects of repeat antigen stimulation. As CMV infection elicits repeat antigen release whereas EBV does not. Principally this is to provide human data to support our PRIMED paper.  
+
+For V2 we are going to change our strategy and implement a linear mixed model, summing by sample and allowing for random effects by person. This should be the best approach to deal with our nested data structure (all because we're reusing data intended for another purpose). We've also removed the more superfluous analysis and comparisons and narrow down the results we require. 
+
+load packages
+```{r packages}
+#library(plyr)
+library(tidyverse)
+library(Seurat)
+library(ggplot2)
+library(ggpubr)
+library(edgeR)
+library(treemapify)
+library(ggrepel)
+library(RColorBrewer)
+library(scales)
+library(org.Hs.eg.db)
+library(clusterProfiler)
+library(enrichplot)
+library(goTools)
+library(fgsea)
+
+set.seed(100)
+theme_set(theme_pubr(base_size = 10))
+```
+
+load data
+```{r data}
+load(file='data/annotated3_MMSO.RData')
+DefaultAssay(MMSO) <- "RNA"
+clonotype_df <- read.csv("data/clonotype_df.csv")
+# as we don't want to disclose CMV-TSEM in this paper
+MMSO$low_celltyping[MMSO$low_celltyping == "CMV-TSEM"] <- "EM"
+```
+
+create volcano function
+```{r volcano}
+plot_volcano <- function(res, lsize=7){
+
+volcano_df <- data.frame(ID=rownames(res), logFC=res$logFC, adj.P.Val=res$FDR)
+
+y_limit <- 1.0e-200
+volcano_df$diffexpressed <- "NO"
+# if log2Foldchange > 0.6 and pvalue < 0.05, set as "UP" 
+volcano_df$diffexpressed[volcano_df$logFC > 0.6 & volcano_df$adj.P.Val < 0.05] <- "Q4"
+# if log2Foldchange < -0.6 and pvalue < 0.05, set as "DOWN"
+volcano_df$diffexpressed[volcano_df$logFC < -0.6 & volcano_df$adj.P.Val < 0.05] <- "N4"
+volcano_df$delabel <- NA
+volcano_df$delabel[volcano_df$diffexpressed != "NO"] <- volcano_df$ID[volcano_df$diffexpressed != "NO"]
+volcano_df$delabel[volcano_df$ID == "CX3CR1"] <- "CX3CR1" # as we always want to label this gene
+# Set p-value floor
+volcano_df$adj.P.Val[volcano_df$adj.P.Val <= y_limit] <- y_limit
+# invert logFC so Non-Binding is on left and CMV is on right
+#volcano_df$logFC <- volcano_df$logFC*-1 # already done in sorted_lrt_table
+
+return(
+ggplot(data=volcano_df, aes(x = logFC, y = -log10(adj.P.Val), col=diffexpressed, label=delabel)) + 
+  geom_vline(xintercept=c(-0.6, 0.6), col="pink") +
+  geom_hline(yintercept=-log10(0.05), col="pink") +
+  geom_point() + 
+  geom_text_repel(size=lsize) +
+  xlim(floor(min(volcano_df$logFC)), ceiling(max(volcano_df$logFC))) + ylim(0, -log10(min(volcano_df$adj.P.Val))) + 
+  scale_color_manual(values=c("orangered4", "black", "skyblue"), breaks=c("Q4", "NO", "N4"), guide="none") + 
+  theme(aspect.ratio=1.25)
+)
+}
+```
+
+```{r subset}
+#only want to use enriched (to reduce unknown CMV binding background), avoiding pilot data as the extra dextramers confuses the concept of 'non-binding'
+# both timepoints no pilot
+cells_to_keep <- colnames(MMSO[["RNA"]]$counts[, MMSO$ID %in% c("E005", "E008", "E017", "E019", "E033", "E037", "E040", "E041", "E042", "E045", "E046", "E047", "E048", "E049")]) 
+MMSO <- subset(MMSO, cells = cells_to_keep)
+
+cells_to_keep <- colnames(MMSO[["RNA"]]$counts[, MMSO$low_celltyping %in% c("CM")])
+CM_cells <- subset(MMSO, cells = cells_to_keep)
+CM_cells
+
+# cannot decide if cluster 21 is CM or EM...
+cells_to_keep <- colnames(MMSO[["RNA"]]$counts[, MMSO$seurat_clusters %in% c("6", "21")])
+CM_cells <- subset(MMSO, cells = cells_to_keep)
+
+cells_to_keep <- colnames(MMSO[["RNA"]]$counts[, MMSO$low_celltyping %in% c("SCM")])
+SCM_cells <- subset(MMSO, cells = cells_to_keep)
+unique(SCM_cells$seurat_clusters)
+SCM_cells
+
+cells_to_keep <- colnames(MMSO[["RNA"]]$counts[, MMSO$low_celltyping %in% c("CM", "SCM")])
+CM_SCM_cells <- subset(MMSO, cells = cells_to_keep)
+
+```
+
+big dotplot first as supplementary to justify our celltypes
+```{r bigdot}
+all_markers <- c("GZMB", "GZMH", "PRF1","GNLY","NKG7","IFNG","CCL5","FGFBP2","CX3CR1","KLRG1","TBX21","ZEB2","PRDM1", "TGFB1", "LCOR", "STAT3", "ZFP36", "TNFAIP3", "CD5", "CD6", "EOMES",
+                 "CCR7","LTB","MALAT1","TCF7","LEF1","MAL","BCL2","SELL", "JAK3", "SATB1", "CD27", 
+                 "IL7R", "S1PR1","CXCR3", "KLF2", 
+                 "PDCD1",  "csp_PD1", "csp_CD45RA", "csp_CD45RO", "csp_KLRG1.1", "csp_CD57")
+
+svg('results/CM_analysis_V2/Dotplot_celltype.svg', height=14, width=7)
+DotPlot(MMSO, features = all_markers, group.by = "low_celltyping", cols = "RdBu", dot.scale = 10) + coord_flip() +
+  theme(text = element_text(size=12), axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) + labs(x="", y="", title="Celltype Markers")
+dev.off()
+
+```
+
+Investigation into CM and SCM cells specifically. 
+```{r SCM}
+# for V2 we are cutting down our comparisons
+subset_list <- list(MMSO, CM_cells, CM_SCM_cells, SCM_cells)
+subset_names <- c("All_cells", "CM_cells", "CM_SCM_cells", "SCM_cells")
+
+for(n in 1:length(subset_list)){
+  cell_subset <- subset_list[[n]]
+  subset_name <- subset_names[n]
+  #recalculate UMAP and other reused stats
+  DefaultAssay(cell_subset) <- "RNA"
+  cell_subset <- NormalizeData(cell_subset)
+  cell_subset <- FindVariableFeatures(cell_subset, nfeatures = 200)
+  VariableFeaturePlot(object = cell_subset)
+  HVGs <- cell_subset@assays$RNA@var.features
+  
+  cell_subset <- ScaleData(cell_subset)
+  cell_subset <- RunPCA(cell_subset, verbose = FALSE, features = HVGs)
+  cell_subset <- RunUMAP(cell_subset, dims = 1:30, reduction = "integrated.cca")
+  DimPlot(cell_subset, label = TRUE, group.by = "SingleR_plot")
+  
+  # plot by specificity
+  DimPlot(cell_subset, label = FALSE, group.by = "CSP_dextramer_binding")
+  DimPlot(cell_subset, label = FALSE, group.by = "VDJDB_species")
+  
+  svg(filename = paste0('results/CM_analysis_V2/UMAP_CellType_', subset_name, '.svg'), height=7, width=14)
+  print(DimPlot(cell_subset, label = FALSE, group.by = "low_celltyping", cols = c(brewer.pal(5, "Set1")), pt.size = 0.1) +
+    labs(title = "CD8 T cell phenotype", x="UMAP_1", y="UMAP_2") + theme_pubr(base_size = 10) + 
+    update_theme(aspect.ratio=1) +
+    guides(color = guide_legend(override.aes = list(size = 20))))
+  dev.off()
+  
+  svg(filename = paste0('results/CM_analysis_V2/UMAP_detailed_CellType_', subset_name, '.svg'), height=7, width=14)
+  print(DimPlot(cell_subset, label = FALSE, group.by = "high_celltyping", pt.size = 1) +
+    labs(title = "CD8 T cell phenotype", x="UMAP_1", y="UMAP_2") + theme_pubr(base_size = 10) + 
+    update_theme(aspect.ratio=1) +
+    guides(color = guide_legend(override.aes = list(size = 20))))
+  dev.off()
+  
+  svg(filename = paste0('results/CM_analysis_V2/UMAP_SampleID_', subset_name, '.svg'), height=7, width=14)
+  print(DimPlot(cell_subset, label = FALSE, group.by = "PairID", pt.size=2) + 
+    labs(title = "SampleID", x="UMAP_1", y="UMAP_2") + theme_pubr(base_size = 10) + 
+    update_theme(aspect.ratio=1) +
+    guides(color = guide_legend(override.aes = list(size = 20))))
+  dev.off()
+  
+  # remove non-binders / unknowns for legibility
+  cells_to_keep <- colnames(cell_subset[["RNA"]]$counts[, cell_subset$CSP_dextramer_binding != "Non-binding" & cell_subset$CSP_dextramer_binding != "Ambiguous" & cell_subset$CSP_dextramer_binding != "unknown"])
+  cell_subset_binders <- subset(cell_subset, cells = cells_to_keep)
+  
+  #really we want CMV and EBV dextramers combined so we'll do that
+  dextramer <- cell_subset$CSP_dextramer_binding
+  dextramer <- plyr::revalue(dextramer, c("A0201_EBV_CLG" = "EBV", "A0201_EBV_GLC" = "EBV", "A0201_NLVPMVATV_CMV" = "CMV", "B0702_RPHERNGFTVL_CMV"="CMV", "B0702_TPRVTGGGAM_CMV" = "CMV", "A0202_YLQPRTFLL_SARSCoV2" = "CoV"))
+  cell_subset$dextramer <- dextramer
+  unique(cell_subset$dextramer)
+  
+  #only want to plot CMV vs non-binding so subset
+  cells_to_keep <- colnames(cell_subset[["RNA"]]$counts[, cell_subset$dextramer %in% c("CMV", "Non-binding")])
+  cell_subset_min <- subset(cell_subset, cells = cells_to_keep)
+  
+  #cell_subset_min <- RunUMAP(cell_subset_min, dims = 1:30, reduction = "integrated.cca") # ignored as we want identical UMAP to previous
+  
+  cell_subset_min$dextramer <- factor(cell_subset_min$dextramer, levels = c("CMV", "Non-binding"))
+  
+  # want to colour CM and SCM cells separately, because it looks nice
+  cell_subset_min$CM_colours <- as.character(cell_subset_min$dextramer)
+  cell_subset_min$SCM_colours <- as.character(cell_subset_min$dextramer)
+  cell_subset_min$CM_colours[cell_subset_min$low_celltyping == "CM" & cell_subset_min$dextramer == "CMV"] <- "CM CMV"
+  cell_subset_min$CM_colours[cell_subset_min$low_celltyping == "CM" & cell_subset_min$dextramer == "Non-binding"] <- "CM Non-binding"
+  #cell_subset_min$dextramer <- factor(cell_subset_min$dextramer, levels = c("CMV", "Non-binding", "CM CMV", "CM Non-binding"))
+  
+    svg(filename=paste0('results/CM_analysis_V2/UMAP_dextramer_', subset_name, '_CMsplit', '.svg'), height=7, width=14)
+  print(DimPlot(cell_subset_min, label = FALSE, group.by = "CM_colours", pt.size=0.1, cols=c("orangered4", "skyblue", "lightcoral", "lightgrey")) + 
+    labs(title = "CMV dextramer binding", x="UMAP_1", y="UMAP_2") + theme_pubr(base_size = 10) + 
+    update_theme(aspect.ratio=1) + guides(color = guide_legend(override.aes = list(size = 20))))
+  dev.off()
+  
+  png(filename=paste0('results/CM_analysis_V2/UMAP_dextramer_', subset_name, '_CMsplit', '.png'), height=2160, width=2160)
+  print(DimPlot(cell_subset_min, label = FALSE, group.by = "CM_colours", pt.size=2, cols=c("orangered4", "skyblue", "lightcoral", "lightgrey")) + 
+    labs(title = "CMV dextramer binding", x="UMAP_1", y="UMAP_2") + theme_minimal(base_size = 60) + 
+    update_theme(aspect.ratio=1, base_size = 40) + guides(color = guide_legend(override.aes = list(size = 60)))) +
+    theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(), base_size = 40)
+  dev.off()
+      
+  cell_subset_min$SCM_colours[cell_subset_min$low_celltyping == "SCM" & cell_subset_min$dextramer == "CMV"] <- "SCM CMV"
+  cell_subset_min$SCM_colours[cell_subset_min$low_celltyping == "SCM" & cell_subset_min$dextramer == "Non-binding"] <- "SCM Non-binding"
+  #cell_subset_min$dextramer <- factor(cell_subset_min$dextramer, levels = c("CMV", "Non-binding", "SCM CMV", "SCM Non-binding"))
+  
+    svg(filename=paste0('results/CM_analysis_V2/UMAP_dextramer_', subset_name, '_SCMsplit', '.svg'), height=7, width=14)
+  print(DimPlot(cell_subset_min, label = FALSE, group.by = "SCM_colours", pt.size=0.1, cols=c("lightcoral", "lightgrey", "orangered4", "skyblue")) + 
+    labs(title = "CMV dextramer binding", x="UMAP_1", y="UMAP_2") + theme_pubr(base_size = 10) + 
+    update_theme(aspect.ratio=1) + guides(color = guide_legend(override.aes = list(size = 20))))
+  dev.off()
+  
+  png(filename=paste0('results/CM_analysis_V2/UMAP_dextramer_', subset_name, '_SCMsplit', '.png'), height=2160, width=2160)
+  print(DimPlot(cell_subset_min, label = FALSE, group.by = "SCM_colours", pt.size=2, cols=c("lightcoral", "lightgrey", "orangered4", "skyblue")) + 
+    labs(title = "CMV dextramer binding", x="UMAP_1", y="UMAP_2") + theme_minimal(base_size = 60) + 
+    update_theme(aspect.ratio=1, base_size = 40) + guides(color = guide_legend(override.aes = list(size = 60)))) +
+    theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(), base_size = 40)
+  dev.off()
+  
+  svg(filename = paste0('results/CM_analysis_V2/UMAP_dextramer_', subset_name, '.svg'), height=32, width=32)
+  print(DimPlot(cell_subset_min, label = FALSE, group.by = "dextramer", pt.size=1, cols=c("lightgrey", "#FC5159")) + 
+    labs(title = "CMV dextramer binding", x="UMAP_1", y="UMAP_2") + theme_pubr(base_size = 10) + 
+    update_theme(aspect.ratio=1) +
+    guides(color = guide_legend(override.aes = list(size = 20))))
+  dev.off()
+  
+  svg(filename = paste0('results/CM_analysis_V2/Violins_', subset_name, '.svg'), height=7, width=14)
+  print(VlnPlot(cell_subset_min, features = c("PRF1", "ZEB2", "NKG7", "TBX21"), layer = "data", idents = NULL, group.by = "dextramer", cols=c("magenta", "cyan", "cyan", "cyan", "cyan", "cyan", "cyan", "cyan"), ncol = 4, pt.size = 0, alpha = 0.5, split.by = "dextramer", split.plot = FALSE))
+  dev.off()
+  
+  up_genes <- c("KLRG1",  "CXCR3", "ZEB2", "PRF1", "GZMK", "GZMB", "GZMA")
+  down_genes <- c("PIK3IP1", "GATA3", "IL7R", "SELL", "LEF1", "TCF7", "CD27")
+  if(subset_name == "CM_cells"){up_genes <- c("KLRG1",  "CXCR3", "ZEB2", "PRF1", "GZMK", "GZMB", "GZMA")} 
+  if(subset_name == "CM_cells"){down_genes <- c("PIK3IP1", "GATA3", "IL7R", "SELL", "LEF1", "TCF7", "CD27")} 
+  if(subset_name == "SCM_cells"){up_genes <- c("NKG7",  "CXCR3", "ZEB2", "PRF1", "TBX21", "KLRD1", "GZMB", "GZMH")} 
+  if(subset_name == "SCM_cells"){down_genes <- c("LEF1", "LTB", "MAL", "RCAN3", "SESN3", "IL7R", "TCF7", "CD27")} 
+  
+  # also a dotplot of select genes, can also use split by, particularly useful for plots with SCM
+  svg(filename = paste0('results/CM_analysis_V2/Dotplot_effector_', subset_name, '.svg'), height=7, width=4)
+  DotPlot(cell_subset_min, features = up_genes, cols = "RdYlBu", group.by = "dextramer") + coord_flip() +
+  theme(text = element_text(size=12), axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+  dev.off()
+  
+  svg(filename = paste0('results/CM_analysis_V2/Dotplot_memory_', subset_name, '.svg'), height=7, width=4)
+  DotPlot(cell_subset_min, features = down_genes, cols = "RdYlBu", group.by = "dextramer") + coord_flip() +
+  theme(text = element_text(size=12), axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+  dev.off()
+  
+  # differential next
+  #not bothering with a differential on all cells, only CM/SCM
+  if(subset_name == "All_cells"){next} 
+  
+  # remove TCR genes from differential
+  full_TCR_gene_list <- as.vector(unlist(read_csv(file='data/HGNC_all_TCR_genes.csv')[,1]))
+  genes_to_keep <- rownames(cell_subset)[!rownames(cell_subset) %in% full_TCR_gene_list] 
+  # recreate assay as subset will remove CSP assay otherwise
+  cell_subset[["RNA"]] <- CreateAssayObject(counts = subset(cell_subset[["RNA"]], features = genes_to_keep)$counts)
+  
+  # there is an argument that because we have so many more non-binding cells than CMV+ that our differential is very unbalanced, therefore we will try downsampling and compare with original results
+  if(subset_name == "CM_cells"){Idents(object = cell_subset) <- "dextramer"}
+  if(subset_name == "CM_cells"){test <- subset(x = cell_subset, downsample = 100)} 
+  
+  pseudo_SCM <- AggregateExpression(cell_subset, assay="RNA", group.by = c("SampleID", "PairID", "dextramer"), return.seurat = T)
+  Cells(pseudo_SCM)
+  # drop any samples with 'ambiguous' dextramer binding, not useful for analysis
+  cells_to_keep <- colnames(pseudo_SCM[["RNA"]]$counts[, pseudo_SCM$dextramer != "Ambiguous"])
+  pseudo_SCM <- subset(pseudo_SCM, cells = cells_to_keep)
+  
+  Idents(pseudo_SCM) <- "dextramer"
+  
+  # setup for differential
+  d <- Seurat2PB(pseudo_SCM, sample="SampleID", cluster="dextramer")
+  Sample <- factor(pseudo_SCM$PairID)
+  Condition <- factor(pseudo_SCM$dextramer, levels=c("CMV", "EBV", "Non-binding"))
+  #Invalid names so we'll perform a quick fix
+  Sample <- gsub("-", "_", Sample)
+  Condition <- gsub("-", "_", Condition)
+  design <- model.matrix(~ Sample + Condition)
+  keep <- filterByExpr(d, group=Condition)
+  d <- d[keep, keep.lib.sizes=FALSE]
+  d <- calcNormFactors(d)
+  d <- estimateDisp(d, design)
+  # intercept is CMV and results are by default versus the last coefficient, so this returns CMV vs NON-binding, I'd rather use named contrasts for clarity but in previous versions using make contrasts alters the data...
+  #CMVvsNon <- makeContrasts(CMV-Non_binding, levels=design)
+  fit <- glmQLFit(y=d, design=design)
+  qlf <- glmQLFTest(fit)
+  topTags(qlf)
+  #likelihood ratio tests work better for paired samples
+  fit <- glmFit(d, design)
+  lrt <- glmLRT(fit)
+  topTags(lrt)
+  
+  sorted_lrt <- topTags(lrt, n=nrow(qlf), adjust.method = "BH", sort.by = "PValue")
+  sorted_lrt_table <- sorted_lrt$table
+  #invert logFC so positive is up in CMV
+  sorted_lrt_table$logFC <- sorted_lrt_table$logFC*-1
+  
+  svg(filename = paste0('results/CM_analysis_V2/volcano_pseudoDE_', subset_name, '_CMVvsNonbinding.svg'), height=7, width=14)
+  print(plot_volcano(sorted_lrt_table, 11))
+  dev.off()
+  
+  # quick check which way is up
+  VlnPlot(pseudo_SCM, features = c("NKG7", "LTB"), group.by = "dextramer")
+  
+  # save our separated results for GO analysis
+  if(subset_name == "CM_cells"){bulk_de_CM_CMVvsNON <- sorted_lrt_table}
+  if(subset_name == "CM_SCM_cells"){bulk_de_CM_SCM_CMVvsNON <- sorted_lrt_table}
+  
+  # and export
+  write.csv(sorted_lrt_table, file=paste0('results/CM_analysis_V2/', subset_name, '_CMVvsNon_binding', '.csv'))
+}
+```
+
+savepoint1
+```{r savepoint1}
+save(list=ls(), file='workspaces/CM_analysis1.RData')
+#load('workspaces/CM_analysis1.RData')
+```
+
+Can we see the same gene enrichment in CMV infection that we see in our mouse restimulation model? With the caveat that translating mouse genes to human isn't perfect. 
+
+Upregulated mouse genes (p<0.15)
+ [1] "Gzma"               "Gzmb"               "Lilrb4b"            "Klrb1c"             "Cx3cr1"             "Emp1"              
+ [7] "Nebl"               "Kcnj8"              "Bhlhe40"            "Cish"               "Gm41331"            "Il2ra"             
+[13] "Lamc1"              "Zeb2"               "Nhsl2"              "Nsg2"               "Lgals3"             "Tnfsf8"            
+[19] "Adamts14"           "Fasl"               "ENSMUSG00000129048" "Ern1"               "Trim30c"            "Prdm1"             
+[25] "Vipr1"              "Tmem163"            "Il12rb2"            "Anxa1"              "A330023F24Rik"      "Tef"               
+[31] "Syne3"              "L1cam"              "Fcgr2b"             "Stx11"              "Inpp4a"             "Alcam"             
+[37] "Bmal1"              "Arhgef12"           "Macir"              "Arid5a"             "Adgre5"             "Gm22442"  
+```{r customGSEA}
+rownames(CM_cells)[grepl("ADGRE", rownames(CM_cells))]
+
+new_human_genes <- c("GZMA","GZMB","KLRB1","CX3CR1","BHLHE40","CISH","IL2RA","ZEB2","NHSL2","LGALS3","TNFSF8","FASLG","ERN1","TRIM5","PRDM1","VIPR1","TMEM163","IL12RB2","ANXA1","TEF","SYNE3","STX11","INPP4A","ALCAM","ARNTL","ARHGEF12","MACIR","ARID5A","ADGRE5", "GZMA","GZMB","GZMK","AFF3","CCR7","PRF1","PRDM1","IL6R","CXCR6","CXCR5","CX3CR1","BACH2","FASLG","KLRG1","HAVCR2","KLRK1","KLRB1","ZEB2","LGALS3","IL2RA","CCL5","CD44","CISH","MKI67","NHSL2","ERN1","SYNE3","IL12RB2","ALCAM")
+
+new_human_genes <- unique(new_human_genes)
+
+# check if genes present
+DotPlot(CM_cells, features = new_human_genes, group.by = "CSP_A0201_NLVPMVATV_CMV", cols = "RdBu") + coord_flip() +
+  theme(text = element_text(size=12), axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+
+cqn <- read.csv('results/CM_analysis_V2/CM_cells_CMVvsNon_binding.csv')
+GLs <- cqn$logFC # ranking numeric variable
+names(GLs) <- cqn$X
+GLs <- sort(GLs, decreasing = TRUE) # want up in CMV
+
+# make a single pathway list 
+our_pathways <- list(up_in_mouse_Tcm = new_human_genes)
+
+fgseaRes <- fgsea(pathways = our_pathways, 
+                  stats    = GLs,
+                  minSize  = 5,
+                  maxSize  = 500)
+fgseaRes
+
+write.csv(fgseaRes[,1:7], file = "results/CM_analysis_V2/fGSEA_up_in_mouse_Tcm.csv") # the leading edge column breaks the export, so we have to clip it. 
+
+plotEnrichment(our_pathways[["up_in_mouse_Tcm"]], GLs) + labs(title="up in mouse Tcm")
+svg(filename='results/CM_analysis_V2/fGSEA_CMV_CM_up_in_mouse_Tcm_logFC.svg', height=4, width=8)
+plotEnrichment(our_pathways[["up_in_mouse_Tcm"]], GLs) + labs(title="up in mouse Tcm")
+dev.off()
+
+png(file='results/CM_analysis_V2/fGSEA_CMV_CM_up_in_mouse_Tcm_logFC.png', height=540, width=1080)
+plotEnrichment(our_pathways[["up_in_mouse_Tcm"]], GLs) + labs(title="up in mouse Tcm")
+dev.off()
+
+plotGseaTable(our_pathways, GLs, fgseaRes, gseaParam=0.5)
+svg(filename='results/CM_analysis_V2/fGSEA_CMV_CM_up_in_mouse_Tcm_Table_logFC.svg', height=2, width=8)
+plotGseaTable(our_pathways, GLs, fgseaRes, gseaParam=0.5)
+dev.off()
+
+# can also try using -log10(pvalue) x (1 or -1) # dependent on direction # instead of logFC
+cqn$PosNeg <- 1
+cqn[cqn$logFC < 0,]$PosNeg <- -1
+pVs <- -log10(cqn$PValue) * cqn$PosNeg
+
+names(pVs) <- cqn$X
+pVs <- sort(pVs, decreasing = TRUE)
+
+fgseaResP <- fgsea(pathways = our_pathways, 
+                  stats    = pVs,
+                  minSize  = 5,
+                  maxSize  = 500)
+
+fgseaResP
+write.csv(fgseaResP[,1:7], file = "results/CM_analysis_V2/fGSEA_up_in_mouse_Tcm_logP.csv")
+
+plotEnrichment(our_pathways[["up_in_mouse_Tcm"]], pVs) + labs(title="up in mouse Tcm")
+svg(filename='results/CM_analysis_V2/fGSEA_CMV_CM_up_in_mouse_Tcm_logP.svg', height=4, width=8)
+plotEnrichment(our_pathways[["up_in_mouse_Tcm"]], pVs) + labs(title="up in mouse Tcm")
+dev.off()
+
+plotGseaTable(our_pathways, pVs, fgseaResP, gseaParam=0.5)
+svg(filename='results/CM_analysis_V2/fGSEA_CMV_CM_up_in_mouse_Tcm_Table_logP.svg', height=2, width=8)
+plotGseaTable(our_pathways, pVs, fgseaResP, gseaParam=0.5)
+dev.off()
+
+```
+
+
+some alternative GO databases to try
+```{r eval=FALSE}
+#KEGG <- download_KEGG("human", keggType = "KEGG", keyType = "kegg")
+
+library(KEGG.db)
+library(AnnotationDbi)
+library(KEGGREST)
+
+#KEGG
+GL <- AnnotationDbi::mapIds(org.Hs.eg.db,
+                                  keys = GL,
+                                  keytype = "SYMBOL",
+                                  column = "ENTREZID",
+                                  multiVals = "first")
+
+BGL <- AnnotationDbi::mapIds(org.Hs.eg.db,
+                                  keys = BGL,
+                                  keytype = "SYMBOL",
+                                  column = "ENTREZID",
+                                  multiVals = "first")
+
+ego <- enrichKEGG(gene = GL,
+            universe      = BGL,
+            organism = "hsa", 
+            keyType       = 'ncbi-geneid', 
+            pAdjustMethod = "BH",
+            pvalueCutoff  = 0.01,
+            qvalueCutoff  = 0.05, 
+            use_internal_data = TRUE) 
+
+KEGG_names <- setNames(sub(" - Homo sapiens \\(human\\)$", "", keggList("pathway", "hsa")), names(keggList("pathway", "hsa")))
+ego@result$Description <- as.character(KEGG_names[names(KEGG_names) %in% ego@result$Description]) # wrong order!!!
+
+ego@result$Description
+
+#DAVID
+ego <- enrichDAVID(gene = GL,
+            universe      = BGL,
+            species = NA, #? 
+            idType = "ENTREZ_GENE_ID", # symbol?
+            annotation = "GOTERM_BP_FAT",
+            pAdjustMethod = "BH",
+            pvalueCutoff  = 0.01,
+            qvalueCutoff  = 0.05)
+
+```
+
+
+Do some GO analysis with cellprofiler
+```{r GO}
+gene_lists <- list(bulk_de_CM_CMVvsNON, bulk_de_CM_SCM_CMVvsNON)
+list_names <- c("CM_CMVvsNonBinding", "CM_SCM_CMVvsNonBinding")
+
+comb.input <- list()
+for(n in 1:length(gene_lists)){
+  cm <- gene_lists[[n]]
+  cm <- cm[!is.na(cm$FDR),]
+  GL <- rownames(cm[cm$FDR <= 0.05 & cm$logFC > 0,]) # just genes that are up in CMV
+  BGL <- rownames(cm)
+  comb.input <-c(comb.input, list(GL)) # combined object for a grouped plot later
+  ego <- enrichGO(gene         = GL,
+                universe      = BGL,
+                OrgDb         = org.Hs.eg.db, 
+                keyType       = 'SYMBOL',
+                ont           = "BP",
+                pAdjustMethod = "BH",
+                pvalueCutoff  = 0.01,
+                qvalueCutoff  = 0.05)
+  # skip if no enriched terms
+  if(length(ego$ID) > 0){ 
+  write.csv(data.frame(ego), file = paste0("results/CM_analysis_V2/", list_names[n], "_GO.csv"))
+  cairo_pdf(filename=paste0('results/CM_analysis_V2/', list_names[n], 'UpInCMV_dotplot.pdf'), height=7, width=7)
+  print(dotplot(ego))
+  dev.off()
+  }
+  
+  # now we've done up, let's do down
+  GL <- rownames(cm[cm$FDR <= 0.05 & cm$logFC < 0,]) # just genes that are up in non-binding
+  BGL <- rownames(cm)
+  comb.input <-c(comb.input, list(GL)) # combined object for a grouped plot later
+  ego <- enrichGO(gene         = GL,
+                universe      = BGL,
+                OrgDb         = org.Hs.eg.db, 
+                keyType       = 'SYMBOL',
+                ont           = "BP",
+                pAdjustMethod = "BH",
+                pvalueCutoff  = 0.01,
+                qvalueCutoff  = 0.05)
+  # skip if no enriched terms
+  if(length(ego$ID) > 0){ 
+  write.csv(data.frame(ego), file = paste0("results/CM_analysis_V2/", list_names[n], "_GO.csv"))
+  cairo_pdf(filename=paste0('results/CM_analysis_V2/', list_names[n], 'UpInNON_dotplot.pdf'), height=7, width=7)
+  print(dotplot(ego))
+  dev.off()
+  }
+}
+
+# we can use our combined object to plot up and down, CM and CM/SCM all at once
+names(comb.input) <- c("CM CMV", "CM Non_binding", "CM+SCM CMV", "CM+SCM Non-binding")
+
+# should give same results as above, just different format
+res.cC <- compareCluster(geneClusters = comb.input,
+                         universe      = BGL,
+                          pAdjustMethod = "BH",
+                          pvalueCutoff = 0.01,
+                         qvalueCutoff  = 0.05,
+                          keyType = "SYMBOL",
+                          OrgDb = "org.Hs.eg.db",
+                          ont = "BP",
+                          fun = "enrichGO")
+
+res.simplify <- clusterProfiler::simplify(x = res.cC, cutoff = 0.7)
+
+write.csv(data.frame(res.simplify), file = "results/CM_analysis_V2/compareResults_GO.csv")
+
+# use Treeplot clustering to arrange y axis
+T1 <- treeplot(pairwise_termsim(res.simplify), showCategory=3)
+T1_ordered <- T1$data[!is.na(T1$data$label),] %>% arrange(group) 
+
+cairo_pdf(filename='results/CM_analysis_V2/compareResults_dotplot.pdf', height=7, width=7)
+dotplot(res.simplify, showCategory=3, label_format=20, size="FoldEnrichment") +
+  theme_classic() +
+  theme(text = element_text(size=12), axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) + 
+  scale_x_discrete(name = "") +
+  scale_y_discrete(name = "", limits=c(T1_ordered$label)) +
+  scale_size_continuous(range=c(0,5), breaks=c(1, 5, 10, 15, 20))
+dev.off()
+
+```
+
+```{r savepoint2}
+sessionInfo()
+save(list=ls(), file='workspaces/CM_analysis2.RData')
+#load('workspaces/CM_analysis2.RData')
+```
